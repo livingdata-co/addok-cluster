@@ -2,8 +2,71 @@ import sys, json
 
 from addok.config import config
 from addok.core import reverse, search
+import addok.helpers.results as _results_module
 
 config.load()
+
+# Search budget: cap collector pipeline time to prevent slow queries
+import time as _time
+import os as _os
+from addok.core import Search as _Search
+
+_SEARCH_BUDGET_MS = int(_os.environ.get('ADDOK_SEARCH_BUDGET_MS', '200'))
+
+_original_search_call = _Search.__call__
+_original_search_intersect = _Search.intersect
+
+def _budgeted_search_call(self, *args, **kwargs):
+  self._search_start = _time.monotonic()
+  self._budget_hit = False
+  return _original_search_call(self, *args, **kwargs)
+
+def _budgeted_intersect(self, keys, limit=0):
+  if _SEARCH_BUDGET_MS > 0 and hasattr(self, '_search_start'):
+    elapsed_ms = (_time.monotonic() - self._search_start) * 1000
+    if elapsed_ms > _SEARCH_BUDGET_MS and self.bucket:
+      if not self._budget_hit:
+        self._budget_hit = True
+        print(f"SEARCH_BUDGET: {elapsed_ms:.0f}ms > {_SEARCH_BUDGET_MS}ms, bucket={len(self.bucket)} | q={getattr(self, 'query', '?')}", file=sys.stderr)
+      return set()
+  return _original_search_intersect(self, keys, limit)
+
+if _SEARCH_BUDGET_MS > 0:
+  _Search.__call__ = _budgeted_search_call
+  _Search.intersect = _budgeted_intersect
+  import sys as _sys
+  print(f"PATCHED Search with budget={_SEARCH_BUDGET_MS}ms", file=_sys.stderr)
+
+# Monkey-patch compare_ngrams with optimized pure Python implementation (x3 faster)
+# Same algorithm as ngram.NGram.compare(s1, s2, N=2, pad_len=0) but avoids
+# re-creating NGram objects on every call.
+def _fast_compare_ngrams(left, right, N=2, pad_len=0):
+  left = str(left)
+  right = str(right)
+  l1, l2 = len(left), len(right)
+  if l1 == 1 and l2 == 1:
+    return 1.0 if left == right else 0.0
+  if l1 < N or l2 < N:
+    return 1.0 if left == right else 0.0
+  n1 = l1 - N + 1
+  n2 = l2 - N + 1
+  c1 = {}
+  for i in range(n1):
+    bg = left[i:i+N]
+    c1[bg] = c1.get(bg, 0) + 1
+  samegrams = 0
+  for i in range(n2):
+    bg = right[i:i+N]
+    cnt = c1.get(bg, 0)
+    if cnt > 0:
+      samegrams += 1
+      c1[bg] = cnt - 1
+  allgrams = n1 + n2 - samegrams
+  if allgrams == 0:
+    return 1.0
+  return float(samegrams) / allgrams
+
+_results_module.compare_ngrams = _fast_compare_ngrams
 
 sys.stdout.flush()
 
@@ -79,5 +142,4 @@ for line in sys.stdin:
       "error": "{0}".format(e),
       "reqId": reqId
     }))
-
   sys.stdout.flush()
